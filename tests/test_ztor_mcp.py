@@ -42,6 +42,10 @@ class FakeMCP(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def do_GET(self):  # noqa: N802  fake R2 signed download
+        FakeMCP.calls.append((self.path, "GET", {}, None))
+        self._send(200, b"glTF!", ctype="model/gltf-binary")
+
     def do_PUT(self):  # noqa: N802  fake S3 presigned part upload
         length = int(self.headers.get("Content-Length", 0))
         data = self.rfile.read(length)
@@ -94,6 +98,13 @@ class FakeMCP(BaseHTTPRequestHandler):
             data = {"result": "created", "post": {"id": 1234, "status": "published", "label": "Posted via Test · AI-assisted"}}
         elif name == "delete_post":
             data = {"deleted": True}
+        elif name == "search_assets":
+            data = {"assets": [{"id": 3, "type": "3d", "title": "Avocado", "formats": ["glb"], "licensor": {"id": "ztor-studio-test", "name": "Ztor Studio (test)"},
+                                "allowed_uses": ["personal", "commercial"], "url": "https://web.example/assets/3"}], "page": 1, "has_more": False}
+        elif name == "get_asset":
+            data = {"asset": {"id": args["asset_id"], "title": "Avocado"}, "license": {"name": "CC0 1.0"}, "expires_in": 600,
+                    "downloads": [{"format": "glb", "size": 5, "url": f"http://127.0.0.1:{port}/r2/avocado.glb", "expires_at": "t"}],
+                    "how_to_credit": "Credit Avocado"}
         elif name == "boom":
             text = json.dumps({"error": {"code": "AGENT_LIMIT_REACHED", "message": "limit", "details": {"resets_at": "t"}}})
             return {"isError": True, "content": [{"type": "text", "text": text}]}
@@ -255,6 +266,35 @@ class ServerTests(unittest.TestCase):
         self.assertIn("https://web.example/en-us/review/7", out)
         code, out, _ = self.run_cli("delete", "7")
         self.assertEqual(json.loads(out), {"deleted": True})
+
+    def test_assets_search_get_and_post_with_asset_ids(self):
+        os.environ["ZTOR_TOKEN"] = FAKE_TOKEN
+        code, out, err = self.run_cli("search-assets", "avocado", "--type", "3d", "--limit", "5")
+        self.assertEqual(code, 0, err)
+        self.assertIn("3\t3d\tAvocado\tglb\tZtor Studio (test)", out)
+        search = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "search_assets"][0]
+        self.assertEqual(search, {"limit": 5, "page": 1, "query": "avocado", "type": "3d"})
+        target = os.path.join(self.tmp.name, "dl")
+        code, out, err = self.run_cli("get-asset", "3", "--download", target)
+        self.assertEqual(code, 0, err)
+        saved = json.loads(out)["saved"]
+        self.assertEqual(saved[0]["format"], "glb")
+        with open(saved[0]["path"], "rb") as fh:
+            self.assertEqual(fh.read(), b"glTF!")
+        code, out, err = self.run_cli("post", "--title", "Asset tag test - Avocado", "--caption", "Uses the avocado", "--asset-ids", "3, 3")
+        self.assertEqual(code, 0, err)
+        create = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "create_post"][-1]
+        self.assertEqual(create["asset_ids"], [3])
+        self.assertEqual(json.loads(out)["asset_ids"], [3])
+        # the same post without the asset is a different post (different key)
+        FakeMCP.calls.clear()
+        self.run_cli("post", "--title", "Asset tag test - Avocado", "--caption", "Uses the avocado")
+        bare = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "create_post"][0]
+        self.assertNotIn("asset_ids", bare)
+        self.assertNotEqual(bare["idempotency_key"], create["idempotency_key"])
+        code, _, err = self.run_cli("post", "--title", "x", "--asset-ids", "1,2,3,4,5,6")
+        self.assertEqual(code, 1)
+        self.assertIn("at most 5", err)
 
 
 if __name__ == "__main__":

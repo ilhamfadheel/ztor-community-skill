@@ -6,10 +6,12 @@ Python 3.8+ standard library only - nothing to pip install.
 
   ztor_mcp.py whoami
   ztor_mcp.py quota
-  ztor_mcp.py post --video FILE --title T [--caption C] [--tags a,b,c] [--draft] [--human-made]
-  ztor_mcp.py post --json POST.json            # {"title", "caption", "tags", "video"}
+  ztor_mcp.py post --video FILE --title T [--caption C] [--tags a,b,c] [--asset-ids 3,4] [--draft] [--human-made]
+  ztor_mcp.py post --json POST.json            # {"title", "caption", "tags", "video", "asset_ids"}
   ztor_mcp.py list [--limit N]
   ztor_mcp.py delete POST_ID
+  ztor_mcp.py search-assets [QUERY] [--type 3d|2d] [--limit N]   # licensed 3D/2D assets posts may use
+  ztor_mcp.py get-asset ASSET_ID [--download DIR]                # licence + signed links (10 min); logged
   ztor_mcp.py tool NAME '{"arg": 1}'           # any MCP tool, e.g. read_feed, search_tags
   ztor_mcp.py login [--no-browser]             # optional OAuth browser sign-in (PKCE)
 
@@ -40,7 +42,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MCP_URL = os.environ.get("ZTOR_MCP_URL", "https://ztorapi.tripcaststudio.com/api/agent/v1/mcp")
 WEB_URL = os.environ.get("ZTOR_WEB_URL", "https://ztorweb.tripcaststudio.com/en-us").rstrip("/")
 HOME = os.path.expanduser(os.environ.get("ZTOR_HOME", "~/.config/ztor"))
@@ -48,7 +50,7 @@ TOKEN_FILE = os.path.expanduser(os.environ.get("ZTOR_TOKEN_FILE", os.path.join(H
 OAUTH_FILE = os.path.join(HOME, "oauth.json")
 CLIENT_FILE = os.path.join(HOME, "client.json")
 AGENT_NAME = os.environ.get("ZTOR_AGENT_NAME", "Ztor community skill")
-SCOPES = "feed:read post:draft post:publish media:upload"
+SCOPES = "feed:read post:draft post:publish media:upload asset:read"
 PROTOCOL = "2025-11-25"
 UA = "ztor-community-skill/" + VERSION
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm"}
@@ -390,11 +392,52 @@ def cmd_quota(_args):
 
 def cmd_list(args):
     for p in tool("list_my_posts", {"limit": args.limit}).get("posts", []):
-        print(f"{p.get('id')}\t{p.get('status')}\t{p.get('title')}\t{post_url(p)}")
+        uses = ", ".join(f"{a.get('title')} (#{a.get('id')})" for a in p.get("assets") or [])
+        print(f"{p.get('id')}\t{p.get('status')}\t{p.get('title')}\t{post_url(p)}" + (f"\tuses: {uses}" if uses else ""))
 
 
 def cmd_delete(args):
     show(tool("delete_post", {"post_id": args.post_id}))
+
+
+def cmd_search_assets(args):
+    query = {"limit": args.limit, "page": args.page}
+    if args.query:
+        query["query"] = args.query
+    if args.type:
+        query["type"] = args.type
+    data = tool("search_assets", query)
+    for a in data.get("assets", []):
+        licensor = (a.get("licensor") or {}).get("name", "")
+        uses = "/".join(a.get("allowed_uses") or [])
+        print(f"{a.get('id')}\t{a.get('type')}\t{a.get('title')}\t{','.join(a.get('formats') or [])}\t{licensor}\t{uses}\t{a.get('url')}")
+    if data.get("has_more"):
+        print(f"(more: --page {int(data.get('page', 1)) + 1})", file=sys.stderr)
+
+
+def safe_name(name):
+    keep = "".join(c if c.isalnum() or c in "-_." else "-" for c in name).strip("-.")
+    return keep or "asset"
+
+
+def cmd_get_asset(args):
+    data = tool("get_asset", {"asset_id": args.asset_id})
+    if not args.download:
+        show(data)
+        return
+    os.makedirs(args.download, exist_ok=True)
+    title = safe_name((data.get("asset") or {}).get("title") or f"asset-{args.asset_id}")
+    saved = []
+    for d in data.get("downloads", []):
+        path = os.path.join(args.download, f"{title}.{safe_name(d.get('format') or 'bin')}")
+        req = urllib.request.Request(d["url"], headers={"User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as res, open(path, "wb") as out:
+                shutil.copyfileobj(res, out)
+        except urllib.error.URLError as err:
+            raise Fail(f"download of {d.get('format')} failed (links expire after {data.get('expires_in')} s; run get-asset again): {err}")
+        saved.append({"format": d.get("format"), "path": path, "bytes": os.path.getsize(path)})
+    show({"asset": data.get("asset"), "license": data.get("license"), "saved": saved, "how_to_credit": data.get("how_to_credit")})
 
 
 def cmd_tool(args):
@@ -500,8 +543,26 @@ def load_post_spec(args):
     if isinstance(tags, str):
         tags = tags.split(",")
     tags = [t.strip().lstrip("#") for t in tags if t and t.strip()]
+    asset_ids = parse_asset_ids(args.asset_ids if args.asset_ids else spec.get("asset_ids", []))
     return ((os.path.expanduser(video) if video else None), title, caption or "", tags,
-            (os.path.expanduser(cover) if cover else None))
+            (os.path.expanduser(cover) if cover else None), asset_ids)
+
+
+def parse_asset_ids(value):
+    """--asset-ids "3,4" or a JSON list -> [3, 4] (deduped, order kept)."""
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    ids = []
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        if not text.isdigit() or int(text) < 1:
+            raise Fail(f"asset id must be a positive number from search-assets, got {text!r}")
+        if int(text) not in ids:
+            ids.append(int(text))
+    if len(ids) > 5:
+        raise Fail("at most 5 assets per post")
+    return ids
 
 
 def cover_image_url(video, cover, no_cover):
@@ -524,7 +585,7 @@ def cover_image_url(video, cover, no_cover):
 
 
 def cmd_post(args):
-    video, title, caption, tags, cover = load_post_spec(args)
+    video, title, caption, tags, cover, asset_ids = load_post_spec(args)
     if not title:
         raise Fail("post needs a --title")
     if video and not os.path.isfile(video):
@@ -573,18 +634,22 @@ def cmd_post(args):
             raise Fail("transcoding failed; nothing was posted")
 
     image_url, cover_sha = cover_image_url(video, cover, args.no_cover)
-    # The cover is part of the post: a different cover is a different post (and key).
-    key = "skill-" + hashlib.sha256(f"{file_sha}|{title}|{caption}|{cover_sha}".encode()).hexdigest()[:40]
+    # The cover is part of the post: a different cover is a different post (and key). So are its assets.
+    assets_part = ("|assets:" + ",".join(str(i) for i in asset_ids)) if asset_ids else ""
+    key = "skill-" + hashlib.sha256(f"{file_sha}|{title}|{caption}|{cover_sha}{assets_part}".encode()).hexdigest()[:40]
     body = {"title": title, "text": caption, "tags": tags, "ai_generated": not args.human_made,
             "draft": bool(args.draft), "idempotency_key": key}
     if media_ref:
         body["video"] = media_ref
     if image_url:
         body["images"] = [image_url]
+    if asset_ids:
+        body["asset_ids"] = asset_ids
     created = tool("create_post", body)
     post = created.get("post", {})
     show({"result": created.get("result"), "id": post.get("id"), "status": post.get("status"),
-          "label": post.get("label"), "url": post_url(post), "media_state": state, "cover": bool(image_url)})
+          "label": post.get("label"), "url": post_url(post), "media_state": state, "cover": bool(image_url),
+          "asset_ids": asset_ids})
 
 
 def build_parser():
@@ -615,8 +680,19 @@ def build_parser():
     p.add_argument("--human-made", action="store_true", help="only for content a person made, not AI")
     p.add_argument("--cover", help="cover image (.jpg/.png/.webp); default: a frame of the video (needs ffmpeg)")
     p.add_argument("--no-cover", action="store_true", help="post without a cover image")
+    p.add_argument("--asset-ids", help="comma-separated licensed asset ids (search-assets) the post uses, up to 5")
     p.add_argument("--wait", type=int, default=420, help="seconds to wait for transcoding")
     p.set_defaults(fn=cmd_post)
+    p = sub.add_parser("search-assets", help="find licensed 3D/2D assets a post may use")
+    p.add_argument("query", nargs="?")
+    p.add_argument("--type", choices=["3d", "2d"])
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--page", type=int, default=1)
+    p.set_defaults(fn=cmd_search_assets)
+    p = sub.add_parser("get-asset", help="licence and signed download links of one asset (recorded as a download)")
+    p.add_argument("asset_id", type=int)
+    p.add_argument("--download", metavar="DIR", help="save the files into DIR right away (links expire in 10 min)")
+    p.set_defaults(fn=cmd_get_asset)
     p = sub.add_parser("tool", help="call any MCP tool with JSON arguments")
     p.add_argument("name")
     p.add_argument("arguments", nargs="?")
