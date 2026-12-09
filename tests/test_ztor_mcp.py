@@ -80,6 +80,9 @@ class FakeMCP(BaseHTTPRequestHandler):
                               "videos": {"used": 0, "limit": 2, "remaining": 2}, "resets_at": "2026-12-10T16:00:00Z"}}
         elif name == "list_my_posts":
             data = {"posts": [{"id": 7, "status": "published", "title": "Hello", "url": "x"}]}
+        elif name == "upload_media" and str(args.get("content_type", "")).startswith("image/"):
+            data = {"step": "upload_image", "upload_url": f"http://127.0.0.1:{port}/oss/cover",
+                    "image_url": "https://cdn.example/images/42/cover.jpg", "expires_in": 300}
         elif name == "upload_media" and "parts" not in args:
             data = {"file_id": "f1", "s3_upload_id": "u1", "part_size": 4, "part_count": 3, "already_uploaded": [],
                     "parts": [{"part_number": n, "url": f"http://127.0.0.1:{port}/s3/{n}"} for n in (1, 2, 3)]}
@@ -218,6 +221,29 @@ class ServerTests(unittest.TestCase):
         self.run_cli("post", "--json", spec, "--orientation", "portrait")
         again = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "create_post"][0]
         self.assertEqual(again["idempotency_key"], create["idempotency_key"])
+
+    def test_post_with_cover(self):
+        os.environ["ZTOR_TOKEN"] = FAKE_TOKEN
+        video = os.path.join(self.tmp.name, "clip.mp4")
+        with open(video, "wb") as fh:
+            fh.write(b"0123456789")
+        cover = os.path.join(self.tmp.name, "cover.jpg")
+        with open(cover, "wb") as fh:
+            fh.write(b"\xff\xd8jpeg")
+        code, out, err = self.run_cli("post", "--video", video, "--title", "T", "--cover", cover)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["cover"])
+        uploads = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "upload_media"]
+        self.assertIn({"content_type": "image/jpeg"}, uploads)
+        self.assertIn(("/oss/cover", "PUT", {"bytes": 6}, None), FakeMCP.calls)
+        create = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "create_post"][0]
+        self.assertEqual(create["images"], ["https://cdn.example/images/42/cover.jpg"])
+        # a different cover is a different post
+        FakeMCP.calls.clear()
+        self.run_cli("post", "--video", video, "--title", "T", "--no-cover")
+        bare = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "create_post"][0]
+        self.assertNotIn("images", bare)
+        self.assertNotEqual(bare["idempotency_key"], create["idempotency_key"])
 
     def test_tool_error_and_list_delete(self):
         os.environ["ZTOR_TOKEN"] = FAKE_TOKEN

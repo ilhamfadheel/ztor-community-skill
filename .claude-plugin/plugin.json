@@ -1,7 +1,7 @@
 {
   "name": "ztor-community",
   "displayName": "Ztor community (Beta)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Post videos to the Ztor community feed through the Ztor MCP server (Beta). Every agent post is labelled AI-assisted.",
   "author": {
     "name": "Ilham Fadhil",

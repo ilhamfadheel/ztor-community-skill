@@ -10,7 +10,7 @@
       "name": "ztor-community",
       "source": "./",
       "description": "Post videos to the Ztor community feed through the Ztor MCP server (Beta): quota, upload, post, list, delete.",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "category": "social",
       "keywords": [
         "ztor",

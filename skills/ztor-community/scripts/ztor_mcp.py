@@ -31,6 +31,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -39,7 +40,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MCP_URL = os.environ.get("ZTOR_MCP_URL", "https://ztorapi.tripcaststudio.com/api/agent/v1/mcp")
 WEB_URL = os.environ.get("ZTOR_WEB_URL", "https://ztorweb.tripcaststudio.com/en-us").rstrip("/")
 HOME = os.path.expanduser(os.environ.get("ZTOR_HOME", "~/.config/ztor"))
@@ -51,6 +52,7 @@ SCOPES = "feed:read post:draft post:publish media:upload"
 PROTOCOL = "2025-11-25"
 UA = "ztor-community-skill/" + VERSION
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm"}
+IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 
 
 class Fail(Exception):
@@ -437,30 +439,98 @@ def put_part(url, path, offset, length):
     raise Fail("storage returned no ETag for a part")
 
 
+def video_duration(path):
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                             capture_output=True, text=True, timeout=30).stdout.strip()
+        return float(out)
+    except (ValueError, subprocess.SubprocessError, OSError):
+        return None
+
+
+def extract_cover(video, workdir):
+    """A JPEG frame of the video as its feed cover (ffmpeg), or None when ffmpeg is missing or fails."""
+    if not shutil.which("ffmpeg"):
+        return None
+    duration = video_duration(video) or 0
+    at = min(max(duration * 0.1, 0.5), 3.0) if duration else 0
+    out = os.path.join(workdir, "cover.jpg")
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{at:.2f}", "-i", video, "-frames:v", "1", "-q:v", "3", out],
+                       capture_output=True, timeout=60, check=True)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return out if os.path.isfile(out) and os.path.getsize(out) > 0 else None
+
+
+def upload_image(path):
+    """upload_media (image) -> PUT the bytes -> the image_url create_post takes."""
+    content_type = IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
+    if not content_type:
+        raise Fail("cover must be .jpg, .png or .webp")
+    start = tool("upload_media", {"content_type": content_type})
+    with open(path, "rb") as fh:
+        data = fh.read()
+    req = urllib.request.Request(start["upload_url"], data=data, method="PUT",
+                                 headers={"Content-Type": content_type, "Content-Length": str(len(data))})
+    try:
+        with urllib.request.urlopen(req, timeout=120):
+            pass
+    except urllib.error.URLError as err:
+        raise Fail(f"upload of the cover image failed: {err}")
+    return start["image_url"]
+
+
 def load_post_spec(args):
     spec = {}
     if args.json:
         with open(args.json) as fh:
             spec = json.load(fh)
         base = os.path.dirname(os.path.abspath(args.json))
-        if spec.get("video") and not os.path.isabs(os.path.expanduser(spec["video"])):
-            spec["video"] = os.path.join(base, spec["video"])
+        for field in ("video", "cover"):
+            if spec.get(field) and not os.path.isabs(os.path.expanduser(spec[field])):
+                spec[field] = os.path.join(base, spec[field])
     video = args.video or spec.get("video")
+    cover = args.cover or spec.get("cover")
     title = args.title or spec.get("title")
     caption = args.caption if args.caption is not None else spec.get("caption", spec.get("text", ""))
     tags = args.tags.split(",") if args.tags else spec.get("tags", [])
     if isinstance(tags, str):
         tags = tags.split(",")
     tags = [t.strip().lstrip("#") for t in tags if t and t.strip()]
-    return (os.path.expanduser(video) if video else None), title, caption or "", tags
+    return ((os.path.expanduser(video) if video else None), title, caption or "", tags,
+            (os.path.expanduser(cover) if cover else None))
+
+
+def cover_image_url(video, cover, no_cover):
+    """The cover's image_url and its sha256: the --cover file, else a frame of the video; (None, "") without one."""
+    if no_cover or not (cover or video):
+        return None, ""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = cover or extract_cover(video, tmp)
+        if not path:
+            print("note: no cover (ffmpeg not found); the feed shows the post without an image. Pass --cover to add one.",
+                  file=sys.stderr)
+            return None, ""
+        try:
+            return upload_image(path), sha256_of(path)
+        except Fail as err:
+            if cover:
+                raise
+            print(f"note: posting without a cover ({err})", file=sys.stderr)
+            return None, ""
 
 
 def cmd_post(args):
-    video, title, caption, tags = load_post_spec(args)
+    video, title, caption, tags, cover = load_post_spec(args)
     if not title:
         raise Fail("post needs a --title")
     if video and not os.path.isfile(video):
         raise Fail(f"video not found: {video}")
+    if cover and not os.path.isfile(cover):
+        raise Fail(f"cover not found: {cover}")
     if len(tags) > 5:
         print(f"note: keeping the first 5 of {len(tags)} tags", file=sys.stderr)
         tags = tags[:5]
@@ -502,15 +572,19 @@ def cmd_post(args):
         if state == "failed":
             raise Fail("transcoding failed; nothing was posted")
 
-    key = "skill-" + hashlib.sha256(f"{file_sha}|{title}|{caption}".encode()).hexdigest()[:40]
+    image_url, cover_sha = cover_image_url(video, cover, args.no_cover)
+    # The cover is part of the post: a different cover is a different post (and key).
+    key = "skill-" + hashlib.sha256(f"{file_sha}|{title}|{caption}|{cover_sha}".encode()).hexdigest()[:40]
     body = {"title": title, "text": caption, "tags": tags, "ai_generated": not args.human_made,
             "draft": bool(args.draft), "idempotency_key": key}
     if media_ref:
         body["video"] = media_ref
+    if image_url:
+        body["images"] = [image_url]
     created = tool("create_post", body)
     post = created.get("post", {})
     show({"result": created.get("result"), "id": post.get("id"), "status": post.get("status"),
-          "label": post.get("label"), "url": post_url(post), "media_state": state})
+          "label": post.get("label"), "url": post_url(post), "media_state": state, "cover": bool(image_url)})
 
 
 def build_parser():
@@ -539,6 +613,8 @@ def build_parser():
     p.add_argument("--draft", action="store_true", help="save as a draft instead of publishing")
     p.add_argument("--orientation", choices=["portrait", "landscape"])
     p.add_argument("--human-made", action="store_true", help="only for content a person made, not AI")
+    p.add_argument("--cover", help="cover image (.jpg/.png/.webp); default: a frame of the video (needs ffmpeg)")
+    p.add_argument("--no-cover", action="store_true", help="post without a cover image")
     p.add_argument("--wait", type=int, default=420, help="seconds to wait for transcoding")
     p.set_defaults(fn=cmd_post)
     p = sub.add_parser("tool", help="call any MCP tool with JSON arguments")

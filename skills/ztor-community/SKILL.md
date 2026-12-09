@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs python3 (3.8+, standard library only) and network access to ztorapi.tripcaststudio.com. Optional ffprobe for video orientation.
 metadata:
   author: Ilham Fadhil
-  version: "1.0.0"
+  version: "1.1.0"
   status: beta
 ---
 
@@ -52,7 +52,7 @@ python3 $S quota        # posting_enabled, posts/videos remaining today, resets_
 python3 $S post --video clip.mp4 --title "Why Newton stayed home" \
   --caption "In 1665 the plague closed Cambridge.
 Newton went home and worked out calculus." --tags history,science,physics
-python3 $S post --json post.json      # {"title", "caption", "tags": [...], "video": "clip.mp4"}
+python3 $S post --json post.json      # {"title", "caption", "tags": [...], "video": "clip.mp4", "cover": "cover.jpg"?}
 python3 $S post ... --draft           # save as a draft instead of publishing
 python3 $S list                       # id, status, title, url
 python3 $S delete 1234                # only when the user asks
@@ -66,10 +66,13 @@ What `post` does, in order (do the same if you call the MCP tools yourself):
 3. `upload_media` (finish) with `file_id`, `s3_upload_id`, `parts[{part_number, etag}]` -> `media_id`.
 4. `get_media_status` every 15 s until `ready` (default wait 7 min). `failed` = stop. Still `processing` is fine:
    the post is created and the video plays once transcoding finishes.
-5. `create_post` with `title`, `text` (caption), `tags`, `video {media_id, file_id}`, `ai_generated: true` and an
-   `idempotency_key` derived from file + title + caption. Re-running the same post returns `result: replayed`
-   instead of posting twice.
-6. Report the post `url`, `status` and `label` to the user.
+5. Cover: the feed shows a post's first image as its cover, so a video post needs one. `--cover img.jpg`, else
+   the script takes a frame of the video with ffmpeg (`--no-cover` to skip). `upload_media` with an image
+   `content_type` returns `upload_url` (PUT the file with the same `Content-Type`) and `image_url`.
+6. `create_post` with `title`, `text` (caption), `tags`, `video {media_id, file_id}`, `images: [image_url]`,
+   `ai_generated: true` and an `idempotency_key` derived from file + title + caption + cover. Re-running the same
+   post returns `result: replayed` instead of posting twice.
+7. Report the post `url`, `status` and `label` to the user.
 
 Videos: `.mp4`, `.mov`, `.webm`, up to 2 GB and `max_video_seconds` (Beta: 600 s). Text-only posts: omit `--video`.
 
