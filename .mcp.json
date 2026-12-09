@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ztor": {
+      "type": "http",
+      "url": "${ZTOR_MCP_URL:-https://ztorapi.tripcaststudio.com/api/agent/v1/mcp}",
+      "headers": {
+        "Authorization": "Bearer ${ZTOR_TOKEN}"
+      }
+    }
+  }
+}

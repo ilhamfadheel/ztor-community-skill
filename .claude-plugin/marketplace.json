@@ -1,0 +1,24 @@
+{
+  "name": "ztor-community-skill",
+  "description": "Agent Skill + MCP setup for posting to the Ztor community (Beta)",
+  "owner": {
+    "name": "Ilham Fadhil",
+    "url": "https://github.com/ilhamfadheel"
+  },
+  "plugins": [
+    {
+      "name": "ztor-community",
+      "source": "./",
+      "description": "Post videos to the Ztor community feed through the Ztor MCP server (Beta): quota, upload, post, list, delete.",
+      "version": "1.0.0",
+      "category": "social",
+      "keywords": [
+        "ztor",
+        "mcp",
+        "video",
+        "community",
+        "social"
+      ]
+    }
+  ]
+}
