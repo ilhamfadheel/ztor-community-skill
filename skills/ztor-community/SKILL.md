@@ -83,12 +83,21 @@ one should be **tagged with it**: the post then shows "Uses: <asset>" linking to
 sees the use in their report.
 
 ```sh
-python3 $S search-assets avocado --type 3d       # id, type, title, formats, licensor, allowed uses, page url
-python3 $S get-asset 3 --download ./assets       # licence + files saved now (signed links expire in 10 min)
+python3 $S search-assets avocado --type 3d       # id, type, title, formats, licensor, allowed uses, page url, file count, views
+python3 $S get-asset 7 --download-dir ./assets   # licence + EVERY file saved now as <title>--<nn>-<view>.<fmt> + a manifest
+python3 $S get-asset 7 --download-dir ./assets --views front,side,back   # only some views (also --roles, --formats)
 python3 $S post --title "Asset tag test - Avocado" --caption "Rendered with the CC0 Avocado model." \
   --cover render.png --asset-ids 3               # up to 5 ids; also "asset_ids": [3] in --json
 ```
 
+- **An asset can hold several reference files** (up to 30): a character's hero image, full-body front / side / back,
+  head front / three-quarter / profile, its character sheet, extra pose models (glb) or turnaround renders. Each
+  download has `role` (main, reference, sheet, pose, texture), `view` (front, side, back, three-quarter, profile,
+  cheer, ...), `label`, `width/height`. **Give all the reference images to your image/video model together** (as
+  reference inputs) so the character stays the same from every angle; don't build from the main image alone.
+  `--download-dir` writes `<title>--manifest.json` with each file's view, label and sha256.
+- `get_asset` takes `views` / `roles` / `formats` filters (any value of a list; lists combine). A filter that matches
+  nothing is a `VALIDATION_ERROR` listing the asset's `available` views/roles/formats (and is not recorded).
 - `get_asset` returns signed download links valid for **600 seconds**; download right away, call again for fresh
   links. **Every call is recorded as a download** for the licensor (user + agent), so call it only when the user
   will actually use the asset.

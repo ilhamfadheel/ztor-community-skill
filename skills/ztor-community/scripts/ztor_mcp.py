@@ -11,7 +11,7 @@ Python 3.8+ standard library only - nothing to pip install.
   ztor_mcp.py list [--limit N]
   ztor_mcp.py delete POST_ID
   ztor_mcp.py search-assets [QUERY] [--type 3d|2d] [--limit N]   # licensed 3D/2D assets posts may use
-  ztor_mcp.py get-asset ASSET_ID [--download DIR]                # licence + signed links (10 min); logged
+  ztor_mcp.py get-asset ASSET_ID [--download-dir DIR] [--views front,side] [--roles ...] [--formats png]  # every reference file, saved as <title>--<nn>-<view>.<fmt>; logged
   ztor_mcp.py tool NAME '{"arg": 1}'           # any MCP tool, e.g. read_feed, search_tags
   ztor_mcp.py login [--no-browser]             # optional OAuth browser sign-in (PKCE)
 
@@ -410,7 +410,8 @@ def cmd_search_assets(args):
     for a in data.get("assets", []):
         licensor = (a.get("licensor") or {}).get("name", "")
         uses = "/".join(a.get("allowed_uses") or [])
-        print(f"{a.get('id')}\t{a.get('type')}\t{a.get('title')}\t{','.join(a.get('formats') or [])}\t{licensor}\t{uses}\t{a.get('url')}")
+        print(f"{a.get('id')}\t{a.get('type')}\t{a.get('title')}\t{','.join(a.get('formats') or [])}\t{licensor}\t{uses}\t{a.get('url')}"
+              f"\t{a.get('file_count', '')} files\t{','.join(a.get('views') or [])}")
     if data.get("has_more"):
         print(f"(more: --page {int(data.get('page', 1)) + 1})", file=sys.stderr)
 
@@ -421,23 +422,44 @@ def safe_name(name):
 
 
 def cmd_get_asset(args):
-    data = tool("get_asset", {"asset_id": args.asset_id})
-    if not args.download:
+    params = {"asset_id": args.asset_id}
+    for field in ("views", "roles", "formats"):
+        value = getattr(args, field, None)
+        if value:
+            params[field] = [v.strip() for v in value.split(",") if v.strip()]
+    data = tool("get_asset", params)
+    target = args.download_dir
+    if not target:
         show(data)
         return
-    os.makedirs(args.download, exist_ok=True)
+    os.makedirs(target, exist_ok=True)
     title = safe_name((data.get("asset") or {}).get("title") or f"asset-{args.asset_id}")
-    saved = []
-    for d in data.get("downloads", []):
-        path = os.path.join(args.download, f"{title}.{safe_name(d.get('format') or 'bin')}")
+    saved, used = [], set()
+    for i, d in enumerate(data.get("downloads", []), start=1):
+        # One file per reference: <title>--<nn>-<view or role>.<format>, e.g. Lin-Wantang--02-front.png
+        tag = safe_name(d.get("view") or d.get("role") or "file")
+        name = f"{title}--{i:02d}-{tag}.{safe_name(d.get('format') or 'bin')}"
+        while name in used:
+            name = name.replace(f"--{i:02d}-", f"--{i:02d}x-", 1)
+        used.add(name)
+        path = os.path.join(target, name)
         req = urllib.request.Request(d["url"], headers={"User-Agent": UA})
+        digest = hashlib.sha256()
         try:
             with urllib.request.urlopen(req, timeout=300) as res, open(path, "wb") as out:
-                shutil.copyfileobj(res, out)
+                for chunk in iter(lambda: res.read(1 << 20), b""):
+                    digest.update(chunk)
+                    out.write(chunk)
         except urllib.error.URLError as err:
-            raise Fail(f"download of {d.get('format')} failed (links expire after {data.get('expires_in')} s; run get-asset again): {err}")
-        saved.append({"format": d.get("format"), "path": path, "bytes": os.path.getsize(path)})
-    show({"asset": data.get("asset"), "license": data.get("license"), "saved": saved, "how_to_credit": data.get("how_to_credit")})
+            raise Fail(f"download of {d.get('view') or d.get('format')} failed (links expire after {data.get('expires_in')} s; run get-asset again): {err}")
+        saved.append({"id": d.get("id"), "role": d.get("role"), "view": d.get("view"), "label": d.get("label"), "format": d.get("format"),
+                      "width": d.get("width"), "height": d.get("height"), "path": path, "bytes": os.path.getsize(path), "sha256": digest.hexdigest()})
+    manifest = {"asset": data.get("asset"), "license": data.get("license"), "available": data.get("available"),
+                "files": saved, "how_to_credit": data.get("how_to_credit")}
+    with open(os.path.join(target, f"{title}--manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=1)
+    show({"asset": data.get("asset"), "license": data.get("license"), "saved": saved, "how_to_credit": data.get("how_to_credit"),
+          "next": "Give the saved reference images (every view) to your image/video model together to keep the subject consistent."})
 
 
 def cmd_tool(args):
@@ -689,9 +711,13 @@ def build_parser():
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--page", type=int, default=1)
     p.set_defaults(fn=cmd_search_assets)
-    p = sub.add_parser("get-asset", help="licence and signed download links of one asset (recorded as a download)")
+    p = sub.add_parser("get-asset", help="licence and signed download links of one asset's files (recorded as a download)")
     p.add_argument("asset_id", type=int)
-    p.add_argument("--download", metavar="DIR", help="save the files into DIR right away (links expire in 10 min)")
+    p.add_argument("--download-dir", "--download", dest="download_dir", metavar="DIR",
+                   help="save every file into DIR right away, named <title>--<nn>-<view>.<format> (links expire in 10 min)")
+    p.add_argument("--views", help="only these views, comma-separated (e.g. front,side,back,three-quarter,profile)")
+    p.add_argument("--roles", help="only these roles, comma-separated (main,reference,sheet,pose,texture)")
+    p.add_argument("--formats", help="only these formats, comma-separated (e.g. png or glb)")
     p.set_defaults(fn=cmd_get_asset)
     p = sub.add_parser("tool", help="call any MCP tool with JSON arguments")
     p.add_argument("name")

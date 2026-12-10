@@ -44,7 +44,7 @@ class FakeMCP(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802  fake R2 signed download
         FakeMCP.calls.append((self.path, "GET", {}, None))
-        self._send(200, b"glTF!", ctype="model/gltf-binary")
+        self._send(200, b"glTF!" if self.path.endswith(".glb") else b"PNG:" + self.path.encode(), ctype="application/octet-stream")
 
     def do_PUT(self):  # noqa: N802  fake S3 presigned part upload
         length = int(self.headers.get("Content-Length", 0))
@@ -100,10 +100,18 @@ class FakeMCP(BaseHTTPRequestHandler):
             data = {"deleted": True}
         elif name == "search_assets":
             data = {"assets": [{"id": 3, "type": "3d", "title": "Avocado", "formats": ["glb"], "licensor": {"id": "ztor-studio-test", "name": "Ztor Studio (test)"},
-                                "allowed_uses": ["personal", "commercial"], "url": "https://web.example/assets/3"}], "page": 1, "has_more": False}
+                                "allowed_uses": ["personal", "commercial"], "url": "https://web.example/assets/3",
+                                "file_count": 1, "views": ["front"]}], "page": 1, "has_more": False}
         elif name == "get_asset":
+            files = [
+                {"id": "a1", "format": "glb", "size": 5, "role": "main", "view": None, "label": None, "url": f"http://127.0.0.1:{port}/r2/avocado.glb", "expires_at": "t"},
+                {"id": "a2", "format": "png", "size": 9, "role": "reference", "view": "front", "label": "Front", "width": 800, "height": 800, "url": f"http://127.0.0.1:{port}/r2/front.png", "expires_at": "t"},
+                {"id": "a3", "format": "png", "size": 9, "role": "reference", "view": "side", "label": "Side", "url": f"http://127.0.0.1:{port}/r2/side.png", "expires_at": "t"},
+            ]
+            views = args.get("views")
             data = {"asset": {"id": args["asset_id"], "title": "Avocado"}, "license": {"name": "CC0 1.0"}, "expires_in": 600,
-                    "downloads": [{"format": "glb", "size": 5, "url": f"http://127.0.0.1:{port}/r2/avocado.glb", "expires_at": "t"}],
+                    "downloads": [f for f in files if not views or f["view"] in views],
+                    "available": {"views": ["front", "side"], "roles": ["main", "reference"], "formats": ["glb", "png"]},
                     "how_to_credit": "Credit Avocado"}
         elif name == "boom":
             text = json.dumps({"error": {"code": "AGENT_LIMIT_REACHED", "message": "limit", "details": {"resets_at": "t"}}})
@@ -272,15 +280,31 @@ class ServerTests(unittest.TestCase):
         code, out, err = self.run_cli("search-assets", "avocado", "--type", "3d", "--limit", "5")
         self.assertEqual(code, 0, err)
         self.assertIn("3\t3d\tAvocado\tglb\tZtor Studio (test)", out)
+        self.assertIn("\t1 files\tfront", out)
         search = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "search_assets"][0]
         self.assertEqual(search, {"limit": 5, "page": 1, "query": "avocado", "type": "3d"})
         target = os.path.join(self.tmp.name, "dl")
         code, out, err = self.run_cli("get-asset", "3", "--download", target)
         self.assertEqual(code, 0, err)
         saved = json.loads(out)["saved"]
-        self.assertEqual(saved[0]["format"], "glb")
+        self.assertEqual([os.path.basename(f["path"]) for f in saved], ["Avocado--01-main.glb", "Avocado--02-front.png", "Avocado--03-side.png"])
+        self.assertEqual([f["label"] for f in saved], [None, "Front", "Side"])
         with open(saved[0]["path"], "rb") as fh:
             self.assertEqual(fh.read(), b"glTF!")
+        import hashlib
+        with open(saved[1]["path"], "rb") as fh:
+            self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), saved[1]["sha256"])
+        with open(os.path.join(target, "Avocado--manifest.json"), encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual([f["view"] for f in manifest["files"]], [None, "front", "side"])
+        self.assertEqual(manifest["available"]["views"], ["front", "side"])
+        # Filters travel to get_asset; --download still works as the old spelling.
+        only = os.path.join(self.tmp.name, "only")
+        code, out, err = self.run_cli("get-asset", "3", "--download", only, "--views", "front, side", "--formats", "png")
+        self.assertEqual(code, 0, err)
+        call = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "get_asset"][-1]
+        self.assertEqual(call, {"asset_id": 3, "views": ["front", "side"], "formats": ["png"]})
+        self.assertEqual(sorted(os.listdir(only)), ["Avocado--01-front.png", "Avocado--02-side.png", "Avocado--manifest.json"])
         code, out, err = self.run_cli("post", "--title", "Asset tag test - Avocado", "--caption", "Uses the avocado", "--asset-ids", "3, 3")
         self.assertEqual(code, 0, err)
         create = [c[2]["arguments"] for c in FakeMCP.calls if c[1] == "tools/call" and c[2]["name"] == "create_post"][-1]
